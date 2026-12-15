@@ -16,8 +16,12 @@
 --   3. Tables linked by FKs are rebuilt together (one TRUNCATE, reloaded parent first).
 --   4. User triggers are disabled during the work (config flag) so audit triggers do not
 --      fire once per row. NOTE: this means DELETE/INSERT triggers do NOT run for this cleanup.
---   5. Child columns come from the explicit workbook mapping in section 2; no name-pattern
---      guesses are used. Actual FK metadata supplies the referenced parent column.
+--   5. Child columns come from the explicit workbook mapping in section 2.
+--      Non-FK child tables: ONLY the column named part_number (also "Part_Number" /
+--      "Part Number") is used, and it is compared with part.code. All other non-FK
+--      columns are ignored. Rows whose part_number is not a retained part code
+--      (deleted parent or dangling value) are removed.
+--      FK columns take the referenced parent column from the actual FK metadata (part.id).
 --      Views are mapped to their base tables and are not modified directly. Workbook tables
 --      absent from public are reported and skipped; missing columns on present tables abort.
 --   6. Temp lookup tables are ANALYZEd and work_mem is raised.
@@ -27,7 +31,7 @@
 -- Rows kept in the parent: proportional quota per combination of group_columns (at least 1
 -- per complete combination), chosen deterministically by MD5(id). Rows with NULL in any
 -- group column are not eligible. A child row is removed when ANY of its mapped non-NULL
--- references points to a parent that is not retained (deleted parent or orphan value).
+-- references points to a parent value that is not retained (deleted parent or orphan value).
 --
 -- Single transaction: any error rolls everything back. Last statement is COMMIT.
 -- =====================================================================================
@@ -109,7 +113,7 @@ CREATE TEMP TABLE run_config (
     parent_schema         name    NOT NULL,  -- parent table schema
     parent_table          name    NOT NULL,  -- parent table
     id_column             name    NOT NULL,  -- unique, not-null key of the parent
-    match_column          name    NOT NULL,  -- parent column held by non-FK child columns (part number)
+    match_column          name    NOT NULL,  -- parent column for child columns named part_number
     group_columns         text[]  NOT NULL,  -- columns defining the variety to preserve
     target_rows           bigint  NOT NULL,  -- parent rows to retain
     rebuild_min_delete_pct numeric NOT NULL, -- table is REBUILT when at least this % of rows go
@@ -198,6 +202,7 @@ CREATE TEMP TABLE workbook_ref_map (
     child_column name NOT NULL,
     link_type text NOT NULL CHECK (link_type IN ('FK', 'NON_FK')),
     child_oid oid,
+    parent_column name,          -- NON_FK: 'code' for part_number columns, NULL = column ignored
     PRIMARY KEY (child_schema, child_table, child_column)
 ) ON COMMIT DROP;
 
@@ -220,7 +225,8 @@ INSERT INTO workbook_view_ref_map VALUES
      'public', 'nrp_quotes_impact_helper', 'part_number');
 
 -- Explicit mapping transcribed from Part_Parent_Child_Tables (3).xlsx.
--- FK columns are verified against PostgreSQL constraints; non-FK columns match part.code.
+-- FK columns are verified against PostgreSQL constraints (they reference part.id).
+-- NON_FK columns: only part_number is used (-> part.code); other columns are ignored.
 INSERT INTO workbook_ref_map (child_schema, child_table, child_column, link_type)
 SELECT 'public', m.child_table, c.child_column, m.link_type
 FROM (VALUES
@@ -496,11 +502,48 @@ BEGIN
             cfg.parent_schema, cfg.parent_table, v_missing;
     END IF;
 
+    -- ---- Non-FK rule: ONLY part_number (also "Part_Number", "Part Number") -> part.code ----
+    UPDATE workbook_ref_map w
+       SET parent_column = cfg.match_column
+     WHERE w.link_type = 'NON_FK'
+       AND lower(replace(w.child_column, ' ', '_')) = 'part_number';
+
+    -- every other non-FK column is ignored: report which ones
+    SELECT string_agg(format('%I.%I.%I', w.child_schema, w.child_table, w.child_column), ', ' ORDER BY
+                       w.child_schema, w.child_table, w.child_column)
+      INTO v_missing
+      FROM workbook_ref_map w
+     WHERE w.link_type = 'NON_FK' AND w.parent_column IS NULL;
+    IF v_missing IS NOT NULL THEN
+        RAISE NOTICE 'IGNORED | non-FK columns other than part_number are not used for cleanup: %', v_missing;
+    END IF;
+
+    SELECT string_agg(DISTINCT format('%I.%I', w.child_schema, w.child_table), ', ' ORDER BY
+                       format('%I.%I', w.child_schema, w.child_table))
+      INTO v_missing
+      FROM workbook_ref_map w
+     WHERE w.link_type = 'NON_FK'
+       AND NOT EXISTS (SELECT 1 FROM workbook_ref_map x
+                       WHERE x.child_oid = w.child_oid AND x.parent_column IS NOT NULL);
+    IF v_missing IS NOT NULL THEN
+        RAISE NOTICE 'TABLES NOT CLEANED | no part_number column mapped, so these tables are left untouched: %', v_missing;
+    END IF;
+
+    FOR r IN
+        SELECT w.child_schema, w.child_table, w.child_column, w.parent_column
+        FROM workbook_ref_map w
+        WHERE w.link_type = 'NON_FK' AND w.parent_column IS NOT NULL
+        ORDER BY w.child_schema, w.child_table, w.child_column
+    LOOP
+        RAISE NOTICE 'COLUMN MAPPING | %.%.% -> %.%',
+            r.child_schema, r.child_table, r.child_column, cfg.parent_table, r.parent_column;
+    END LOOP;
+
     INSERT INTO child_ref_map
         (child_schema, child_table, child_column, parent_column, source, child_oid)
-    SELECT w.child_schema, w.child_table, w.child_column, cfg.match_column, 'WORKBOOK', w.child_oid
+    SELECT w.child_schema, w.child_table, w.child_column, w.parent_column, 'WORKBOOK', w.child_oid
     FROM workbook_ref_map w
-    WHERE w.link_type = 'NON_FK'
+    WHERE w.link_type = 'NON_FK' AND w.parent_column IS NOT NULL
     ON CONFLICT DO NOTHING;
 
     SELECT COUNT(*) FILTER (WHERE source = 'FK'),
@@ -678,10 +721,19 @@ BEGIN
             cfg.parent_schema, cfg.parent_table, cfg.id_column, col, col)
         INTO n;
         IF n > 0 THEN
-            RAISE EXCEPTION 'Parent column % has % deleted rows sharing a value with a retained row; child mapping would be ambiguous', col, n;
+            IF col::text = ANY (ARRAY[cfg.id_column::text, cfg.match_column::text]) THEN
+                -- id and code identify one part; sharing a value here means bad data
+                RAISE EXCEPTION 'Parent column % has % deleted rows sharing a value with a retained row; child mapping would be ambiguous', col, n;
+            ELSE
+                -- non-unique descriptive columns (short_part_number, current_part_number, ...):
+                -- a value is retained when at least one retained part holds it
+                RAISE NOTICE 'AMBIGUITY ACCEPTED | %.% | % deleted parts share a value with a retained part; child rows with that value are KEPT',
+                    cfg.parent_table, col, n;
+            END IF;
         END IF;
         PERFORM pg_temp.log_step(
-            format('Ambiguity check passed for %s.%s', cfg.parent_table, col), n, v_started_at);
+            format('Ambiguity check done for %s.%s (shared values with deleted parts: %s)',
+                   cfg.parent_table, col, n), n, v_started_at);
     END LOOP;
     PERFORM pg_temp.exec_logged('ANALYZE keep_values', 'ANALYZE pg_temp.keep_values');
 END
