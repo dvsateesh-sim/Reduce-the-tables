@@ -2,6 +2,8 @@
 -- PART DATA REDUCTION - FAST VERSION (set-based, no row-by-row deletes where avoidable)
 -- =====================================================================================
 -- Requires PostgreSQL 12+. Edit the run_config INSERT in section 1 and child mapping in section 2.
+-- Run it after connecting pgAdmin to the target database; no database name is embedded.
+-- The target database must have the same configured public.part and child-table structure.
 --
 -- HOW IT IS FAST
 --   1. One hash-join scan per child table (LEFT JOIN to a small lookup of retained values)
@@ -16,12 +18,8 @@
 --   3. Tables linked by FKs are rebuilt together (one TRUNCATE, reloaded parent first).
 --   4. User triggers are disabled during the work (config flag) so audit triggers do not
 --      fire once per row. NOTE: this means DELETE/INSERT triggers do NOT run for this cleanup.
---   5. Child columns come from the explicit workbook mapping in section 2.
---      Non-FK child tables: ONLY the column named part_number (also "Part_Number" /
---      "Part Number") is used, and it is compared with part.code. All other non-FK
---      columns are ignored. Rows whose part_number is not a retained part code
---      (deleted parent or dangling value) are removed.
---      FK columns take the referenced parent column from the actual FK metadata (part.id).
+--   5. Child columns come from the explicit workbook mapping in section 2; no name-pattern
+--      guesses are used. Actual FK metadata supplies the referenced parent column.
 --      Views are mapped to their base tables and are not modified directly. Workbook tables
 --      absent from public are reported and skipped; missing columns on present tables abort.
 --   6. Temp lookup tables are ANALYZEd and work_mem is raised.
@@ -30,8 +28,10 @@
 --
 -- Rows kept in the parent: proportional quota per combination of group_columns (at least 1
 -- per complete combination), chosen deterministically by MD5(id). Rows with NULL in any
--- group column are not eligible. A child row is removed when ANY of its mapped non-NULL
--- references points to a parent value that is not retained (deleted parent or orphan value).
+-- group column are not eligible. For child tables, a row is removed when ANY mapped
+-- non-NULL reference points to a parent that is not retained. Exception: LPP row
+-- retention is based on local_part_pricing.short_part_number only; part_number does
+-- not independently cause an LPP row to be removed.
 --
 -- Single transaction: any error rolls everything back. Last statement is COMMIT.
 -- =====================================================================================
@@ -108,14 +108,16 @@ END
 $do$;
 
 -- ------------------------------------------------------------------ 1. CONFIGURATION (only place to edit)
--- Test with 6,000 retained rows; change target_rows to 60,000 for production.
+-- Retain 10% of the current parent-table rows (rounded to the nearest row).
+-- The target is calculated from the selected database's live row count.
 CREATE TEMP TABLE run_config (
     parent_schema         name    NOT NULL,  -- parent table schema
     parent_table          name    NOT NULL,  -- parent table
     id_column             name    NOT NULL,  -- unique, not-null key of the parent
-    match_column          name    NOT NULL,  -- parent column for child columns named part_number
+    match_column          name    NOT NULL,  -- parent column held by non-FK child columns (part number)
     group_columns         text[]  NOT NULL,  -- columns defining the variety to preserve
-    target_rows           bigint  NOT NULL,  -- parent rows to retain
+    target_rows           bigint  NOT NULL,  -- calculated from live row count and retention_percent
+    retention_percent     numeric NOT NULL CHECK (retention_percent > 0 AND retention_percent <= 100),
     rebuild_min_delete_pct numeric NOT NULL, -- table is REBUILT when at least this % of rows go
     disable_user_triggers boolean NOT NULL,  -- skip user triggers during the cleanup
     validate_children     boolean NOT NULL,  -- final re-scan of every child (safer, slower)
@@ -126,14 +128,14 @@ CREATE TEMP TABLE run_config (
 ) ON COMMIT DROP;
 
 INSERT INTO run_config (
-    parent_schema, parent_table, id_column, match_column, group_columns, target_rows,
+    parent_schema, parent_table, id_column, match_column, group_columns, target_rows, retention_percent,
     rebuild_min_delete_pct, disable_user_triggers,
     validate_children, work_mem, lock_timeout, statement_timeout
 ) VALUES (
     'public', 'part', 'id', 'code',
     ARRAY['pricing_admin_owner', 'product_bu', 'business_owner',
           'fin_business_code', 'fin_sub_business_code'],
-    6000,
+    0, 10,
     25, true,
     true, '512MB', '10s', '0'
 );
@@ -153,8 +155,9 @@ BEGIN
     IF cfg.parent_oid IS NULL THEN
         RAISE EXCEPTION 'Parent table %.% does not exist', cfg.parent_schema, cfg.parent_table;
     END IF;
-    IF cardinality(cfg.group_columns) = 0 OR cfg.target_rows <= 0 THEN
-        RAISE EXCEPTION 'group_columns must not be empty and target_rows must be > 0';
+    IF cardinality(cfg.group_columns) = 0
+       OR cfg.retention_percent <= 0 OR cfg.retention_percent > 100 THEN
+        RAISE EXCEPTION 'group_columns must not be empty and retention_percent must be in (0, 100]';
     END IF;
 
     PERFORM set_config('lock_timeout', cfg.lock_timeout, true);
@@ -184,8 +187,17 @@ BEGIN
         RAISE EXCEPTION 'Parent id must be NOT NULL and unique: rows %, non-null %, distinct %',
             n_total, n_ids, n_distinct;
     END IF;
+    UPDATE run_config
+       SET target_rows = ROUND(n_total * cfg.retention_percent / 100.0)::bigint;
+    SELECT * INTO cfg FROM run_config;
+    IF cfg.target_rows < 1 THEN
+        RAISE EXCEPTION 'Retention percentage % rounds to zero rows for parent count %',
+            cfg.retention_percent, n_total;
+    END IF;
     PERFORM pg_temp.log_step(
-        format('Parent baseline: %s rows, id unique and not null', n_total), n_total, v_started_at);
+        format('Parent baseline: %s rows, retaining %s rows at %s%%',
+               n_total, cfg.target_rows, cfg.retention_percent),
+        n_total, v_started_at);
 END
 $do$;
 
@@ -202,7 +214,6 @@ CREATE TEMP TABLE workbook_ref_map (
     child_column name NOT NULL,
     link_type text NOT NULL CHECK (link_type IN ('FK', 'NON_FK')),
     child_oid oid,
-    parent_column name,          -- NON_FK: 'code' for part_number columns, NULL = column ignored
     PRIMARY KEY (child_schema, child_table, child_column)
 ) ON COMMIT DROP;
 
@@ -217,16 +228,13 @@ CREATE TEMP TABLE workbook_view_ref_map (
 ) ON COMMIT DROP;
 
 INSERT INTO workbook_view_ref_map VALUES
-    ('public', 'local_part_pricing_mds', 'part_number',
-     'public', 'local_part_pricing', 'part_number'),
     ('public', 'local_part_pricing_mds', 'short_part_number',
      'public', 'local_part_pricing', 'short_part_number'),
     ('public', 'nrp_rpt_quotes_impact_analysis', 'part_number',
      'public', 'nrp_quotes_impact_helper', 'part_number');
 
 -- Explicit mapping transcribed from Part_Parent_Child_Tables (3).xlsx.
--- FK columns are verified against PostgreSQL constraints (they reference part.id).
--- NON_FK columns: only part_number is used (-> part.code); other columns are ignored.
+-- FK columns are verified against PostgreSQL constraints; non-FK columns match part.code.
 INSERT INTO workbook_ref_map (child_schema, child_table, child_column, link_type)
 SELECT 'public', m.child_table, c.child_column, m.link_type
 FROM (VALUES
@@ -239,7 +247,9 @@ FROM (VALUES
     ('s_clear_published_price', ARRAY['part_number']::text[], 'FK'),
     ('xdn_pricing_additions', ARRAY['part_number']::text[], 'FK'),
     ('dn_pricing', ARRAY['part_number', 'previous_part_number']::text[], 'NON_FK'),
-    ('local_part_pricing', ARRAY['part_number', 'short_part_number']::text[], 'NON_FK'),
+    -- Retain LPP rows by short_part_number only; part_number does not decide
+    -- whether the regional pricing row survives.
+    ('local_part_pricing', ARRAY['short_part_number']::text[], 'NON_FK'),
     ('price_list_detail', ARRAY['part_number', 'short_part_number']::text[], 'NON_FK'),
     ('price_list_release', ARRAY['part_number', 'short_part_number']::text[], 'NON_FK'),
     ('p_pricing_action_detail', ARRAY['part_number']::text[], 'NON_FK'),
@@ -285,7 +295,7 @@ FROM (VALUES
     ('dim_sales', ARRAY['part_number']::text[], 'NON_FK'),
     ('dim_sales_oem', ARRAY['part_number']::text[], 'NON_FK'),
     ('msbi_sales_oem_price', ARRAY['part_number']::text[], 'NON_FK'),
-    ('local_part_pricing_mds', ARRAY['part_number', 'short_part_number']::text[], 'NON_FK'),
+    ('local_part_pricing_mds', ARRAY['short_part_number']::text[], 'NON_FK'),
     ('mds_backup_base_price', ARRAY['part_number']::text[], 'NON_FK'),
     ('mds_backup_dn_pricing', ARRAY['part_number']::text[], 'NON_FK'),
     ('mds_backup_local_part_pricing', ARRAY['part_number']::text[], 'NON_FK'),
@@ -502,48 +512,11 @@ BEGIN
             cfg.parent_schema, cfg.parent_table, v_missing;
     END IF;
 
-    -- ---- Non-FK rule: ONLY part_number (also "Part_Number", "Part Number") -> part.code ----
-    UPDATE workbook_ref_map w
-       SET parent_column = cfg.match_column
-     WHERE w.link_type = 'NON_FK'
-       AND lower(replace(w.child_column, ' ', '_')) = 'part_number';
-
-    -- every other non-FK column is ignored: report which ones
-    SELECT string_agg(format('%I.%I.%I', w.child_schema, w.child_table, w.child_column), ', ' ORDER BY
-                       w.child_schema, w.child_table, w.child_column)
-      INTO v_missing
-      FROM workbook_ref_map w
-     WHERE w.link_type = 'NON_FK' AND w.parent_column IS NULL;
-    IF v_missing IS NOT NULL THEN
-        RAISE NOTICE 'IGNORED | non-FK columns other than part_number are not used for cleanup: %', v_missing;
-    END IF;
-
-    SELECT string_agg(DISTINCT format('%I.%I', w.child_schema, w.child_table), ', ' ORDER BY
-                       format('%I.%I', w.child_schema, w.child_table))
-      INTO v_missing
-      FROM workbook_ref_map w
-     WHERE w.link_type = 'NON_FK'
-       AND NOT EXISTS (SELECT 1 FROM workbook_ref_map x
-                       WHERE x.child_oid = w.child_oid AND x.parent_column IS NOT NULL);
-    IF v_missing IS NOT NULL THEN
-        RAISE NOTICE 'TABLES NOT CLEANED | no part_number column mapped, so these tables are left untouched: %', v_missing;
-    END IF;
-
-    FOR r IN
-        SELECT w.child_schema, w.child_table, w.child_column, w.parent_column
-        FROM workbook_ref_map w
-        WHERE w.link_type = 'NON_FK' AND w.parent_column IS NOT NULL
-        ORDER BY w.child_schema, w.child_table, w.child_column
-    LOOP
-        RAISE NOTICE 'COLUMN MAPPING | %.%.% -> %.%',
-            r.child_schema, r.child_table, r.child_column, cfg.parent_table, r.parent_column;
-    END LOOP;
-
     INSERT INTO child_ref_map
         (child_schema, child_table, child_column, parent_column, source, child_oid)
-    SELECT w.child_schema, w.child_table, w.child_column, w.parent_column, 'WORKBOOK', w.child_oid
+    SELECT w.child_schema, w.child_table, w.child_column, cfg.match_column, 'WORKBOOK', w.child_oid
     FROM workbook_ref_map w
-    WHERE w.link_type = 'NON_FK' AND w.parent_column IS NOT NULL
+    WHERE w.link_type = 'NON_FK'
     ON CONFLICT DO NOTHING;
 
     SELECT COUNT(*) FILTER (WHERE source = 'FK'),
@@ -721,19 +694,10 @@ BEGIN
             cfg.parent_schema, cfg.parent_table, cfg.id_column, col, col)
         INTO n;
         IF n > 0 THEN
-            IF col::text = ANY (ARRAY[cfg.id_column::text, cfg.match_column::text]) THEN
-                -- id and code identify one part; sharing a value here means bad data
-                RAISE EXCEPTION 'Parent column % has % deleted rows sharing a value with a retained row; child mapping would be ambiguous', col, n;
-            ELSE
-                -- non-unique descriptive columns (short_part_number, current_part_number, ...):
-                -- a value is retained when at least one retained part holds it
-                RAISE NOTICE 'AMBIGUITY ACCEPTED | %.% | % deleted parts share a value with a retained part; child rows with that value are KEPT',
-                    cfg.parent_table, col, n;
-            END IF;
+            RAISE EXCEPTION 'Parent column % has % deleted rows sharing a value with a retained row; child mapping would be ambiguous', col, n;
         END IF;
         PERFORM pg_temp.log_step(
-            format('Ambiguity check done for %s.%s (shared values with deleted parts: %s)',
-                   cfg.parent_table, col, n), n, v_started_at);
+            format('Ambiguity check passed for %s.%s', cfg.parent_table, col), n, v_started_at);
     END LOOP;
     PERFORM pg_temp.exec_logged('ANALYZE keep_values', 'ANALYZE pg_temp.keep_values');
 END
